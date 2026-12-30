@@ -59,6 +59,7 @@ from ._asyncio import (
 )
 from ._context import (
     Info,
+    LocalVar,
     ParentInfo,
     RootInfo,
     UpdateInfo,
@@ -198,6 +199,7 @@ __all__ = [
     "as_completed",
     "wait",
     "Info",
+    "LocalVar",
     "ParentInfo",
     "RootInfo",
     "UpdateInfo",

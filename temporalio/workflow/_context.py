@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from random import Random
-from typing import TYPE_CHECKING, Any, NoReturn, overload
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar, overload
 
 import nexusrpc
 from nexusrpc import InputT, OutputT
@@ -18,7 +18,7 @@ import temporalio.common
 import temporalio.converter
 
 from ..types import AnyType, ParamType
-from ._exceptions import _NotInWorkflowEventLoopError
+from ._exceptions import ReadOnlyContextError, _NotInWorkflowEventLoopError
 
 if TYPE_CHECKING:
     from ._activities import ActivityCancellationType, ActivityHandle
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Info",
+    "LocalVar",
     "ParentInfo",
     "RootInfo",
     "UpdateInfo",
@@ -277,6 +278,8 @@ class _Runtime(ABC):
     def __init__(self) -> None:
         super().__init__()
         self._logger_details: Mapping[str, Any] | None = None
+        # A handle can check its owner without keeping the workflow runtime alive.
+        self._local_var_scope = object()
 
     @property
     def logger_details(self) -> Mapping[str, Any]:
@@ -558,6 +561,52 @@ class _Runtime(ABC):
     def workflow_register_random_seed_callback(
         self, callback: Callable[[int], None]
     ) -> None: ...
+
+
+_T = TypeVar("_T")
+
+
+class LocalVar(Generic[_T]):
+    """A typed value shared by tasks and handlers in one workflow run.
+
+    Create the handle inside a workflow or workflow interceptor and pass it to
+    code that needs the same value. Each handle is independent. For example::
+
+        current_user = workflow.LocalVar[str]()
+        current_user.set("alice")
+        assert current_user.get() == "alice"
+
+    Values are in-memory workflow state rebuilt during replay. They are not
+    propagated to activities, child workflows, or continue-as-new runs.
+    """
+
+    def __init__(self, *, default: _T | None = None) -> None:
+        """Create a variable bound to the current run with an optional initial value."""
+        self._scope = _Runtime.current()._local_var_scope
+        self._value = default
+
+    def __copy__(self) -> LocalVar[_T]:
+        """Keep shallow copies bound to the same value."""
+        return self
+
+    def _runtime(self) -> _Runtime:
+        runtime = _Runtime.current()
+        if runtime._local_var_scope is not self._scope:
+            raise RuntimeError("LocalVar belongs to a different workflow run")
+        return runtime
+
+    def get(self) -> _T | None:
+        """Return the current value, or the default (None if omitted) until set."""
+        self._runtime()
+        return self._value
+
+    def set(self, value: _T) -> None:
+        """Set the value, raising ReadOnlyContextError in queries and update validators."""
+        if self._runtime().workflow_is_read_only():
+            raise ReadOnlyContextError(
+                "While in read-only function, action attempted: LocalVar.set"
+            )
+        self._value = value
 
 
 _current_update_info: contextvars.ContextVar[UpdateInfo] = contextvars.ContextVar(
